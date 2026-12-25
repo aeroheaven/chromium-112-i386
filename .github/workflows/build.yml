@@ -16,6 +16,10 @@ on:
         description: "self-hosted runner 的自定义标签"
         required: false
         default: "chromium-112-i386"
+      ninja_budget_minutes:
+        description: "分段编译：单次最多编多少分钟（0=不限）。到点自动存盘退出，再次触发即续编"
+        required: false
+        default: "0"
       publish_release:
         description: "构建成功后创建 Release 并上传 zip"
         type: boolean
@@ -42,13 +46,27 @@ jobs:
         run: bash scripts/preflight.sh
 
       - name: Build（depot_tools + gclient + gn + ninja）
+        id: build
         env:
           BUILD_ROOT: ${{ runner.tool_cache }}/chromium-112-i386
           CHROMIUM_TAG: ${{ inputs.chromium_tag }}
           SYMBOL_LEVEL: ${{ inputs.symbol_level }}
-        run: bash scripts/build.sh
+          NINJA_BUDGET: ${{ inputs.ninja_budget_minutes != '0' && fromJSON(inputs.ninja_budget_minutes) * 60 || 0 }}
+        run: |
+          set +e
+          bash scripts/build.sh
+          rc=$?
+          set -e
+          if [ "$rc" = "78" ]; then
+            echo "本段预算用尽，进度已保存在 runner 的上一次 out 目录里，重新触发本工作流即可续编。" >> "$GITHUB_STEP_SUMMARY"
+            echo "incomplete=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          [ "$rc" = "0" ] || exit "$rc"
+          echo "incomplete=false" >> "$GITHUB_OUTPUT"
 
       - name: Package
+        if: steps.build.outputs.incomplete != 'true'
         env:
           BUILD_ROOT: ${{ runner.tool_cache }}/chromium-112-i386
           CHROMIUM_TAG: ${{ inputs.chromium_tag }}
@@ -58,6 +76,7 @@ jobs:
           bash scripts/package.sh "$OUT_DIR" "$CHROMIUM_TAG"
 
       - name: Upload artifact
+        if: steps.build.outputs.incomplete != 'true'
         uses: actions/upload-artifact@v4
         with:
           name: chromium-${{ inputs.chromium_tag }}-linux-i386
@@ -68,7 +87,7 @@ jobs:
           retention-days: 30
 
       - name: Publish GitHub Release
-        if: inputs.publish_release
+        if: inputs.publish_release && steps.build.outputs.incomplete != 'true'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           CHROMIUM_TAG: ${{ inputs.chromium_tag }}

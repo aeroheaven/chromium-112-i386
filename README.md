@@ -24,6 +24,34 @@
 
 ---
 
+## 分段编译（分几次跑完）
+
+已内建支持：`NINJA_BUDGET=<秒>` 到点就让 ninja 存盘退出（退出码 78），
+下次再跑同一个 `BUILD_ROOT` 会自动续编（ninja 增量，不用重下源码、不用重跑 gn）。
+
+```bash
+# 例：每次只编 90 分钟，跑 4 次即完成
+NINJA_BUDGET=5400 bash scripts/build.sh     # 退出码 78 = 未完成，继续下一次
+```
+
+Actions 里对应输入 `ninja_budget_minutes`（0=不限）：这一轮没收尾时不会打包/发 Release，
+只写一条 summary，重新触发即续。
+
+**但分段解决的是「6 小时超时」，不是「磁盘不足」**，两件事要分开看：
+
+| 瓶颈 | 分段有没有用 |
+|---|---|
+| 单 job 6 小时超时 | ✅ 有用，`NINJA_BUDGET` 可把一次构建切成任意多段 |
+| 单 job 磁盘 ~14 GiB（清掉预装 SDK 后上限约 40–60 GiB） | ❌ 无用：分段后**峰值磁盘不变**，仍要同时放 `src`(≈12 GiB) + clang 工具链(≈3 GiB) + i386 sysroot(≈1 GiB) + `out/x86-release`(symbol_level=0 约 12–20 GiB)，合计 ≈30–50 GiB |
+| 跨 job 交接 `out/` | ❌ 麻烦：`actions/cache` 单仓库上限 10 GiB，装不下；走 artifact/Release 每段要上传下载 20 GiB 级数据，还要每段重跑 `fetch/gclient sync`，比直接编译更慢更容易挂 |
+| 4 核的算力 | ➖ 只是把总时长（≈6–10 h）摊到多段 |
+
+所以：
+
+- **自己的机器 / larger runner 上**：`NINJA_BUDGET` 很值得用（避免长时间占机器、被中断也能续）。
+- **纯托管 runner 上**：分段 + artifact 交接理论上能拼，实测大概率卡在磁盘与搬运上，不推荐。
+  真要在托管 runner 上编，唯一现实的做法是换 larger runner（更大磁盘）或挂 self-hosted。
+
 ## 用法
 
 ### 1. 注册 self-hosted runner（一次性，约 5 分钟）
@@ -51,6 +79,7 @@ sudo ./svc.sh install && sudo ./svc.sh start     # 常驻后台
 | `chromium_tag` | `112.0.5615.214` | 必须是 112 分支的 tag |
 | `symbol_level` | `1` | `0` 最快最小（无符号表，约省 1/3 时间和磁盘）；`2` 完整调试信息（磁盘要 150 GiB+） |
 | `runner_label` | `chromium-112-i386` | self-hosted runner 的自定义标签 |
+| `ninja_budget_minutes` | `0` | 分段编译：单段最多编译多少分钟，`0` 不限；到点自动存盘，重触发即续 |
 | `publish_release` | `true` | 成功后建 Release 并上传 zip |
 
 构建完成后 zip 既在 **Actions 的 artifact** 里，也会挂到 **Releases**（tag 形如 `i386-112.0.5615.214`）。

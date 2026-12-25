@@ -7,6 +7,8 @@ TAG=${CHROMIUM_TAG:-112.0.5615.214}
 BUILD_ROOT=${BUILD_ROOT:-$HOME/chromium-112-i386}
 SYMBOL_LEVEL=${SYMBOL_LEVEL:-1}
 JOBS=${JOBS:-$(nproc)}
+# 分段编译：NINJA_BUDGET 单位秒。到点就存盘退出（退出码 78），重新跑本脚本会接着编（ninja 增量）
+NINJA_BUDGET=${NINJA_BUDGET:-0}
 SKIP_DEPS=${SKIP_DEPS:-0}
 DEPOT_TOOLS_PIN=${DEPOT_TOOLS_PIN:-}
 # 32 位构建输出目录名
@@ -99,7 +101,24 @@ log "gn gen"
 
 # ---------------------------------------------------------------- 编译
 log "编译 chrome (j=$JOBS)，预计数小时"
-autoninja -C "$OUT" -j "$JOBS" chrome
+if [ "$NINJA_BUDGET" -gt 0 ]; then
+  log "分段模式：本段预算 ${NINJA_BUDGET}s，到点存盘退出，重跑即续"
+  set +e
+  timeout --signal=INT "$NINJA_BUDGET" autoninja -C "$OUT" -j "$JOBS" chrome
+  rc=$?
+  set -e
+  case "$rc" in
+    0) : ;;
+    124|130|137)
+      echo
+      echo "== 本段预算用尽，进度已保存（$OUT 目前 $(du -sh "$OUT" 2>/dev/null | cut -f1)）=="
+      echo "   再次运行 build.sh 会自动接着编，不要删 out 目录。"
+      exit 78 ;;
+    *) exit "$rc" ;;
+  esac
+else
+  autoninja -C "$OUT" -j "$JOBS" chrome
+fi
 
 log "构建完成: $(ls -lh "$OUT/chrome" 2>/dev/null | awk '{print $5, $9}')"
 echo "OUT_DIR=$OUT" > "$BUILD_ROOT/last-build.env"
