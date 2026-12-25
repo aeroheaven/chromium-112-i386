@@ -1,0 +1,86 @@
+name: build-chromium-112-i386
+
+# 只能跑在 self-hosted runner 上（GitHub 托管 runner 只有 14 GiB 空闲磁盘 / 6h 上限，跑不动 Chromium）
+on:
+  workflow_dispatch:
+    inputs:
+      chromium_tag:
+        description: "Chromium 112 版本号（tag）"
+        required: false
+        default: "112.0.5615.214"
+      symbol_level:
+        description: "symbol_level：0 最快最小 / 1 保留函数名 / 2 完整调试信息"
+        required: false
+        default: "1"
+      runner_label:
+        description: "self-hosted runner 的自定义标签"
+        required: false
+        default: "chromium-112-i386"
+      publish_release:
+        description: "构建成功后创建 Release 并上传 zip"
+        type: boolean
+        default: true
+
+permissions:
+  contents: write
+
+concurrency:
+  group: chromium-112-i386
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: [self-hosted, linux, "${{ inputs.runner_label }}"]
+    timeout-minutes: 1440
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Preflight（磁盘 / 内存 / 核数体检）
+        env:
+          BUILD_ROOT: ${{ runner.tool_cache }}/chromium-112-i386
+        run: bash scripts/preflight.sh
+
+      - name: Build（depot_tools + gclient + gn + ninja）
+        env:
+          BUILD_ROOT: ${{ runner.tool_cache }}/chromium-112-i386
+          CHROMIUM_TAG: ${{ inputs.chromium_tag }}
+          SYMBOL_LEVEL: ${{ inputs.symbol_level }}
+        run: bash scripts/build.sh
+
+      - name: Package
+        env:
+          BUILD_ROOT: ${{ runner.tool_cache }}/chromium-112-i386
+          CHROMIUM_TAG: ${{ inputs.chromium_tag }}
+        run: |
+          set -euo pipefail
+          . "$BUILD_ROOT/last-build.env"
+          bash scripts/package.sh "$OUT_DIR" "$CHROMIUM_TAG"
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: chromium-${{ inputs.chromium_tag }}-linux-i386
+          path: |
+            dist/chromium-*.zip
+            dist/SHA256SUMS
+          compression-level: 0
+          retention-days: 30
+
+      - name: Publish GitHub Release
+        if: inputs.publish_release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          CHROMIUM_TAG: ${{ inputs.chromium_tag }}
+        run: |
+          set -euo pipefail
+          TAG="i386-${CHROMIUM_TAG}"
+          if ! gh release view "$TAG" >/dev/null 2>&1; then
+            gh release create "$TAG" \
+              --title "Chromium ${CHROMIUM_TAG} (Linux i386 / 32-bit)" \
+              --notes "自行编译的 Chromium ${CHROMIUM_TAG} 32 位 Linux 构建。
+
+          解压后运行 ./chromium（详见包内 README.txt）。
+          非官方构建，Chromium 112 已 EOL，无安全更新。"
+          fi
+          gh release upload "$TAG" dist/chromium-*.zip dist/SHA256SUMS --clobber
